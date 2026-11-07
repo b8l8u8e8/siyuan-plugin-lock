@@ -8,6 +8,7 @@ const {
   Dialog,
   Setting,
   getAllEditor,
+  lockScreen: nativeLockScreen,
 } = require("siyuan");
 
 let cryptoNode;
@@ -4691,8 +4692,9 @@ class UiLockGuardPlugin extends Plugin {
     if (remaining <= 0 && !this.autoLockTriggered) {
       this.autoLockTriggered = true;
       const ok = await this.triggerAppLock();
-      if (ok) showMessage(this.t("autoLock.triggered"));
-      else showMessage(this.t("autoLock.actionFailed"));
+      // The native API starts an asynchronous save/logout flow and reports its
+      // own errors. Invoking it alone does not confirm that the screen is locked.
+      if (!ok) showMessage(this.t("autoLock.actionFailed"));
       this.lastActivity = nowTs();
     }
   }
@@ -4848,47 +4850,32 @@ class UiLockGuardPlugin extends Plugin {
   }
 
   async triggerAppLock() {
+    if (globalThis.siyuan?.config?.readonly || globalThis.siyuan?.isPublish) return false;
     try {
-      const ipcRenderer = globalThis?.require?.("electron")?.ipcRenderer;
-      if (ipcRenderer?.send) {
-        ipcRenderer.send("siyuan-send-windows", {cmd: "lockscreen"});
+      // Let SiYuan save the layout/editors and handle logout on current clients.
+      // The old window IPC command is no longer accepted by newer versions.
+      if (typeof nativeLockScreen === "function") {
+        await nativeLockScreen();
         return true;
       }
-    } catch {
-      // ignore
-    }
-    try {
-      await fetchSyncPost("/api/system/logoutAuth", {});
+
+      // Older plugin APIs do not export lockScreen. logoutAuth is available
+      // since the minimum supported version (2.9.0); explicitly redirect since
+      // those kernels do not broadcast a logoutAuth window notification.
+      if (typeof getAllEditor === "function") {
+        await Promise.all(getAllEditor().map((editor) => editor?.flushPendingTransactions?.()));
+      }
+      const response = await fetchSyncPost("/api/system/logoutAuth", {});
+      if (response?.code !== 0) return false;
       const url = new URL(window.location.origin);
       url.pathname = "/check-auth";
       url.searchParams.set("to", window.location.href);
       window.location.href = url.href;
       return true;
-    } catch {
-      // ignore
+    } catch (error) {
+      console.error("[SiYuan Lock] Failed to lock the app:", error);
+      return false;
     }
-    const fallbackFns = [
-      () => globalThis.siyuan?.lockScreen?.open?.(),
-      () => globalThis.siyuan?.lockScreen?.show?.(),
-      () => globalThis.siyuan?.lockScreen?.lock?.(),
-      () => globalThis.siyuan?.layout?.lockScreen?.open?.(),
-      () => globalThis.siyuan?.layout?.lockScreen?.show?.(),
-      () => globalThis.siyuan?.layout?.lockScreen?.lock?.(),
-      () => globalThis.siyuan?.layout?.lock?.open?.(),
-      () => globalThis.siyuan?.layout?.lock?.show?.(),
-      () => globalThis.siyuan?.layout?.lock?.lock?.(),
-      () => globalThis.siyuan?.mobile?.lockScreen?.open?.(),
-      () => globalThis.siyuan?.mobile?.lockScreen?.show?.(),
-    ];
-    for (const fn of fallbackFns) {
-      try {
-        const result = fn();
-        if (result !== undefined) return true;
-      } catch {
-        // ignore
-      }
-    }
-    return false;
   }
 }
 
